@@ -1,0 +1,20 @@
+# TrueNAS SCALE: Apps -> Discover Apps -> Custom App -> Install via YAML
+# Docker Compose: save as docker-compose.yml and run `docker compose up -d`
+#
+# Before deploying, change the four values marked CHANGE.
+
+services:
+  crawler:
+    image: ghcr.io/fadlan-weaboat/crawl4ai-scraper:latest
+    restart: unless-stopped
+    shm_size: 1g                      # Chromium crashes without this
+    ports:
+      - '8080:80'                     # CHANGE the left number if 8080 is taken
+    environment:
+      - INTERVAL_MIN=30               # minutes between crawls
+      - KEEP_HISTORY=false            # true = also keep timestamped copies of changed pages
+      - URLS=https://example.com,https://example.org/docs     # CHANGE: comma-separated list
+      # CHANGE: bcrypt hash from `caddy hash-password`, with every $ doubled to $$
+      - CADDY_HASH=$$2a$$14$$PASTE_REST_OF_HASH_HERE
+    volumes:
+      - /mnt/POOL/crawler/output:/data   # CHANGE: where the .md files are saved

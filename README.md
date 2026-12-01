@@ -83,6 +83,23 @@ curl -u ai:your-long-password http://SERVER_IP:8080/example_com.md
 To change sites or timing, edit the variables and restart the app. No rebuild
 is needed.
 
+## Optional: Slack summaries
+
+If `SLACK_BOT_TOKEN` is set, the container also runs `app/watcher.py`. It watches `/data`, and whenever a page's `.md` file is new or changed it asks an OpenAI-compatible LLM (such as Open WebUI) for a summary and posts it to Slack, with PDF links listed at the end. Leave the token out and nothing extra runs.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SLACK_BOT_TOKEN` | none | Slack bot token (`xoxb-...`); enables the summarizer |
+| `SLACK_CHANNEL` | `#all-market-data` | Channel to post in (invite the bot to it) |
+| `OPENAI_BASE_URL` | `http://openwebui:8080/api` | Base URL including the API prefix (Open WebUI: `.../api`, vLLM/OpenAI: `.../v1`) |
+| `OPENAI_API_KEY` | `EMPTY` | API key (Open WebUI requires a real one) |
+| `MODEL_NAME` | none | Model ID, as listed by `{OPENAI_BASE_URL}/models` |
+| `PROCESS_EXISTING` | `false` | `true` summarizes files already in `/data` at startup |
+| `SOURCE_BASE_URL` | none | Resolves relative PDF links |
+| `MAX_INPUT_CHARS` | `300000` | Longer pages are truncated before summarizing |
+
+Processed-file state is kept in `/data/.summarizer/`, so restarts don't re-post unchanged pages. Never put tokens in this repo; set them only in your deployment.
+
 ## Letting an AI read the files
 
 The file server uses basic auth: username `ai`, password = the one you hashed.

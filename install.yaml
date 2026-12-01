@@ -1,20 +1,32 @@
 # TrueNAS SCALE: Apps -> Discover Apps -> Custom App -> Install via YAML
 # Docker Compose: save as docker-compose.yml and run `docker compose up -d`
 #
-# Before deploying, change the four values marked CHANGE.
+# Before deploying, change the values marked CHANGE.
+# Never commit real tokens to this public repo; paste them only in TrueNAS.
 
 services:
   crawler:
     image: ghcr.io/fadlan-weaboat/crawl4ai-scraper:latest
     restart: unless-stopped
+    pull_policy: always
     shm_size: 1g                      # Chromium crashes without this
     ports:
       - '8080:80'                     # CHANGE the left number if 8080 is taken
     environment:
       - INTERVAL_MIN=30               # minutes between crawls
-      - KEEP_HISTORY=false            # true = also keep timestamped copies of changed pages
+      - KEEP_HISTORY=false            # keep false: history copies are ignored by the summarizer anyway
       - URLS=https://example.com,https://example.org/docs     # CHANGE: comma-separated list
       # CHANGE: bcrypt hash from `caddy hash-password`, with every $ doubled to $$
       - CADDY_HASH=$$2a$$14$$PASTE_REST_OF_HASH_HERE
+
+      # --- Slack summarizer (optional: leave SLACK_BOT_TOKEN out to disable) ---
+      - SLACK_BOT_TOKEN=xoxb-REPLACE_ME                    # CHANGE
+      - "SLACK_CHANNEL=#all-market-data"                   # CHANGE
+      # Open WebUI base URL including /api, using the TrueNAS IP and the app's port
+      - OPENAI_BASE_URL=http://192.168.1.10:30028/api      # CHANGE
+      - OPENAI_API_KEY=sk-REPLACE_ME                       # CHANGE (Open WebUI API key)
+      - MODEL_NAME=your-model-id                           # CHANGE
+      # - PROCESS_EXISTING=true       # set once to summarize pages already crawled
+      # - SOURCE_BASE_URL=https://example.com
     volumes:
       - /mnt/POOL/crawler/output:/data   # CHANGE: where the .md files are saved

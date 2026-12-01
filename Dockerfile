@@ -7,6 +7,7 @@ COPY --from=caddy:alpine /usr/bin/caddy /usr/local/bin/caddy
 RUN pip install crawl4ai
 RUN crawl4ai-setup || true
 RUN playwright install --with-deps chromium
+RUN pip install requests slack-sdk watchdog
 
 COPY Caddyfile /etc/caddy/Caddyfile
 COPY start.sh /usr/local/bin/start.sh

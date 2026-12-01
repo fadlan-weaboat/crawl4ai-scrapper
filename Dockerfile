@@ -1,35 +1,19 @@
-name: Build and push image
+FROM python:3.11-slim
+LABEL org.opencontainers.image.source=https://github.com/fadlan-weaboat/crawl4ai-scrapper
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 CRAWL_OUT=/data
 
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
+COPY --from=caddy:alpine /usr/bin/caddy /usr/local/bin/caddy
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE: ghcr.io/fadlan-weaboat/crawl4ai-scraper
+RUN pip install crawl4ai
+RUN crawl4ai-setup || true
+RUN playwright install --with-deps chromium
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          platforms: linux/amd64
-          tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:sha-${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+COPY Caddyfile /etc/caddy/Caddyfile
+COPY start.sh /usr/local/bin/start.sh
+RUN chmod +x /usr/local/bin/start.sh
+
+WORKDIR /app
+COPY app/ /app/
+
+EXPOSE 80
+CMD ["start.sh"]

@@ -1,3 +1,7 @@
+# Same as install.yaml, plus a Tailscale sidecar so the crawler's browser exits
+# through one of your Tailscale exit nodes (e.g. a phone on cellular).
+# Requires: an exit node approved in the Tailscale admin console, a reusable
+# auth key, and /dev/net/tun on the host.
 services:
   tailscale:
     image: tailscale/tailscale:stable
@@ -15,22 +19,30 @@ services:
       - TS_SOCKS5_SERVER=:1055
       - TS_EXTRA_ARGS=--exit-node=100.REPLACE.ME.IP --exit-node-allow-lan-access
     volumes:
-      - /mnt/YOURPOOL/apps/crawler/ts-state:/var/lib/tailscale
+      - /mnt/YOURPOOL/crawler/ts-state:/var/lib/tailscale
 
   crawler:
     image: ghcr.io/fadlan-weaboat/crawl4ai-scraper:latest
+    pull_policy: always
     restart: unless-stopped
     shm_size: 1g
     depends_on:
       - tailscale
     ports:
-      - "8080:80"
+      - '8080:80'
     environment:
       - INTERVAL_MIN=30
       - KEEP_HISTORY=false
       - URLS=https://example.com,https://example.org/docs
       # every $ in the bcrypt hash must be doubled to $$ inside YAML
       - CADDY_HASH=$$2a$$14$$PASTE_REST_OF_HASH_HERE
+      - SLACK_BOT_TOKEN=xoxb-REPLACE_ME
+      - SLACK_CHANNEL=#your-channel
+      - OPENAI_BASE_URL=http://YOUR-LLM-HOST:PORT/api
+      - OPENAI_API_KEY=REPLACE_ME
+      - MODEL_NAME=your-model-id
       - PROXY_URL=socks5://tailscale:1055
+      - FALLBACK_DIRECT=true   # retry directly if the exit node is unreachable
+      - TEXT_MODE=true         # skip images to save proxy data
     volumes:
-      - /mnt/YOURPOOL/apps/crawler/data:/data
+      - /mnt/YOURPOOL/crawler/output:/data

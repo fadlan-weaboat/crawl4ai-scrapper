@@ -1,34 +1,23 @@
-# TrueNAS SCALE: Apps -> Discover Apps -> (⋮) Custom App -> Install via YAML
-# (or Apps -> crawler -> Edit, to replace the config of the existing app)
-# Replace every value marked CHANGE. Paste real tokens only in TrueNAS, never in GitHub.
-
-services:
-  crawler:
-    image: ghcr.io/fadlan-weaboat/crawl4ai-scraper:latest
-    restart: unless-stopped
-    pull_policy: always
-    shm_size: 1g                      # Chromium crashes without this
-    ports:
-      - '8080:80'                     # CHANGE the left number if 8080 is taken
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: crawler-ts
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
     environment:
-      # --- Crawler ---
-      - INTERVAL_MIN=30               # minutes between crawls
-      - KEEP_HISTORY=false
-      - URLS=https://example.com,https://example.org/docs        # CHANGE: comma-separated list
-      # CHANGE: bcrypt hash from `caddy hash-password`, every $ doubled to $$
-      - CADDY_HASH=$$2a$$14$$PASTE_REST_OF_HASH_HERE
-
-      # --- Slack summarizer ---
-      - SLACK_BOT_TOKEN=xoxb-REPLACE_ME                          # CHANGE: Bot User OAuth Token
-      - "SLACK_CHANNEL=#all-market-data"                         # CHANGE (or a channel ID like C0123ABCDEF)
-
-      # --- Open WebUI (base URL must include /api) ---
-      - OPENAI_BASE_URL=http://192.168.1.10:30028/api            # CHANGE: TrueNAS IP + Open WebUI port
-      - OPENAI_API_KEY=sk-REPLACE_ME                             # CHANGE: Open WebUI API key
-      - MODEL_NAME=your-model-id                                 # CHANGE: model ID from /api/models
-
-      # --- Optional ---
-      # - PROCESS_EXISTING=true       # run once to summarize pages already crawled, then remove
-      # - SOURCE_BASE_URL=https://example.com   # resolves relative PDF links
+      - TS_AUTHKEY=tskey-auth-xxxxx          # from the admin console, Settings > Keys
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_USERSPACE=false
+      - TS_EXTRA_ARGS=--exit-node=100.x.y.z --exit-node-allow-lan-access=true
     volumes:
-      - /mnt/POOL/crawler/output:/data   # CHANGE: your pool/dataset path
+      - /your/path/ts-state:/var/lib/tailscale
+
+  proxy:
+    image: <a small HTTP proxy image, e.g. tinyproxy>
+    network_mode: service:tailscale          # shares Tailscale's network, so its traffic exits via the phone
+
+  crawler:
+    # ...existing settings
+    environment:
+      - PROXY_URL=http://tailscale:8888      # port depends on the proxy image

@@ -1,7 +1,9 @@
-# Same as install.yaml, plus a Tailscale sidecar so the crawler's browser exits
+# Crawler + Slack watcher, with a Tailscale sidecar so the crawler's browser exits
 # through one of your Tailscale exit nodes (e.g. a phone on cellular).
-# Requires: an exit node approved in the Tailscale admin console, a reusable
-# auth key, and /dev/net/tun on the host.
+# Needs: an exit node approved in the Tailscale admin console, a reusable auth key,
+# and /dev/net/tun on the host.
+# Don't want Tailscale? Delete the `tailscale` service, the `depends_on` block, and
+# the PROXY_URL / FALLBACK_DIRECT / TEXT_MODE lines.
 services:
   tailscale:
     image: tailscale/tailscale:stable
@@ -36,11 +38,15 @@ services:
       - URLS=https://example.com,https://example.org/docs
       # every $ in the bcrypt hash must be doubled to $$ inside YAML
       - CADDY_HASH=$$2a$$14$$PASTE_REST_OF_HASH_HERE
+      # Slack watcher: summarizes new pages with an OpenAI-compatible LLM
       - SLACK_BOT_TOKEN=xoxb-REPLACE_ME
       - SLACK_CHANNEL=#your-channel
+      # optional routing: site-or-path=#chan1|#chan2,other-site=#chan1 (unmatched -> SLACK_CHANNEL)
+      - CHANNEL_MAP=example.com=#channel-one|#channel-two,example.org=#channel-one
       - OPENAI_BASE_URL=http://YOUR-LLM-HOST:PORT/api
       - OPENAI_API_KEY=REPLACE_ME
       - MODEL_NAME=your-model-id
+      # proxy through the Tailscale exit node
       - PROXY_URL=socks5://tailscale:1055
       - FALLBACK_DIRECT=true   # retry directly if the exit node is unreachable
       - TEXT_MODE=true         # skip images to save proxy data

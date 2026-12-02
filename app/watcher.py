@@ -13,8 +13,14 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # very old Python
+    ZoneInfo = None
 
 import requests
 from slack_sdk import WebClient
@@ -80,6 +86,17 @@ def channels_for(source_url: str | None, file_name: str) -> list[str]:
     return out or [SLACK_CHANNEL]
 
 
+# What the LLM should keep. Everything else on a page is dropped before posting.
+FOCUS_TOPICS = os.getenv(
+    "FOCUS_TOPICS",
+    "economy, trade, finance, banking, stock and capital markets, currencies, commodities, "
+    "monetary and fiscal policy, business and corporate news (earnings, mergers, company "
+    "filings and announcements), and regulation that affects these",
+)
+# Timestamps shown in Slack are converted to this zone.
+TIMEZONE = os.getenv("TIMEZONE", "Asia/Jakarta")
+TZ_LABEL = os.getenv("TZ_LABEL", "WIB")
+
 # Fallback base for relative links when a file has no "<!-- source: URL -->" header
 SOURCE_BASE_URL = os.getenv("SOURCE_BASE_URL", "")
 ONLY_NEW = env_bool("ONLY_NEW", True)  # skip items already posted for this page
@@ -118,17 +135,21 @@ slack_client = WebClient(
     retry_handlers=[RateLimitErrorRetryHandler(max_retry_count=3)],
 )
 
-SYSTEM_PROMPT = f"""You extract news items from a scraped web page (Crawl4AI Markdown).
+SYSTEM_PROMPT = f"""You filter and extract news items from a scraped web page (Crawl4AI Markdown).
+Focus topics: {FOCUS_TOPICS}.
 Rules:
-1. Ignore navigation menus, cookie banners, ads and footer boilerplate. Report only real news, announcements or updates.
-2. Return ONLY a JSON array and nothing else. Each element is an object with these keys:
+1. Ignore navigation menus, cookie banners, ads, "related" or "trending" sidebars and footer boilerplate.
+2. Keep ONLY items that are clearly about the focus topics. Drop everything else (sports, entertainment, celebrities, crime, lifestyle, general politics, local incidents) unless the item itself is about its economic or market impact. When unsure, leave the item out.
+3. Return ONLY a JSON array and nothing else. Each element is an object with these keys:
    "headline": short headline, max 120 characters.
-   "summary": one or two plain sentences, no Markdown.
+   "summary": one or two plain sentences with the key facts (figures, companies, policy), no Markdown.
+   "published": ISO 8601 date-time of publication for THIS item (YYYY-MM-DDTHH:MM:SS+07:00), only if the document shows an absolute date for it. Use +07:00 when the page shows WIB or no timezone. Add the time only if the document shows it, otherwise give the date only (YYYY-MM-DD). Otherwise null.
+   "published_raw": the publication time of THIS item copied exactly as written in the document (for example "2 jam lalu" or "Rabu, 2 Des 2026 14:35 WIB"), or null.
    "url": link to the article or source page for THIS item, copied exactly from the document, or null.
    "pdf": link to a PDF document for THIS item, copied exactly from the document, or null.
-3. NEVER invent or modify URLs. Use only URLs that appear in the document. Use null when an item has none.
-4. If there is no news, return [].
-5. At most {MAX_ITEMS} items, most recent first."""
+4. NEVER invent or guess dates, times or URLs. Use only what appears in the document. Use null when something is not shown.
+5. If no item matches the focus topics, return [].
+6. At most {MAX_ITEMS} items, most recent first."""
 
 # Used only if the model's JSON cannot be parsed
 FALLBACK_PROMPT = """You are an assistant that summarizes Crawl4AI scraped Markdown documents for Slack.
@@ -262,6 +283,59 @@ def parse_items(reply: str) -> list[dict]:
     return [d for d in data if isinstance(d, dict) and str(d.get("headline", "")).strip()]
 
 
+# ---- published-time helpers ------------------------------------------------
+def _local_tz():
+    try:
+        return ZoneInfo(TIMEZONE)
+    except Exception:  # missing tzdata or bad name: fall back to UTC+7
+        return timezone(timedelta(hours=7))
+
+
+LOCAL_TZ = _local_tz()
+REL_RE = re.compile(
+    r"(\d+)\s*(detik|menit|jam|hari|seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)"
+    r"\s*(?:yang\s+)?(?:lalu|ago)",
+    re.IGNORECASE,
+)
+REL_UNITS = {
+    "detik": "seconds", "sec": "seconds", "second": "seconds",
+    "menit": "minutes", "min": "minutes", "minute": "minutes",
+    "jam": "hours", "hr": "hours", "hour": "hours",
+    "hari": "days", "day": "days",
+}
+
+
+def format_published(iso, raw) -> str | None:
+    """Human-readable publish time: exact if the model gave a valid ISO date,
+    approximate ("≈") for relative times like '2 jam lalu', otherwise the raw text."""
+    iso = iso.strip() if isinstance(iso, str) else ""
+    raw = raw.strip() if isinstance(raw, str) else ""
+    now = datetime.now(LOCAL_TZ)
+
+    if iso:
+        try:
+            has_time = len(iso) > 10
+            dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=LOCAL_TZ)
+            dt = dt.astimezone(LOCAL_TZ)
+            if dt > now + timedelta(days=1):  # model error: far in the future
+                raise ValueError("future date")
+            return dt.strftime("%d %b %Y, %H:%M ") + TZ_LABEL if has_time else dt.strftime("%d %b %Y")
+        except ValueError:
+            pass
+
+    m = REL_RE.search(raw)
+    if m:
+        unit = REL_UNITS.get(m.group(2).lower().rstrip("s"))
+        if unit:
+            dt = now - timedelta(**{unit: int(m.group(1))})
+            fmt = "%d %b %Y" if unit == "days" else "%d %b %Y, %H:%M "
+            return "≈ " + dt.strftime(fmt) + ("" if unit == "days" else TZ_LABEL)
+
+    return raw[:60] or None
+
+
 def build_item(item: dict, links: dict, base: str, source_url: str | None) -> dict:
     """Render one news item. The link line sits directly under the item."""
     headline = str(item.get("headline", "")).strip()[:200]
@@ -285,7 +359,15 @@ def build_item(item: dict, links: dict, base: str, source_url: str | None) -> di
     if not link_parts and source_url:
         link_parts.append(f"<{source_url}|Source page>")
 
+    published = format_published(item.get("published"), item.get("published_raw"))
+
     lines = [f"*{slack_escape(headline)}*"]
+    if published:
+        lines.append(f"🕒 _{slack_escape(published)}_")
+    else:
+        # the page gave no usable date: stamp when we detected it, so every item has a time
+        # in the message text itself (people tend to overlook Slack's own message time)
+        lines.append(f"🕒 _Detected {datetime.now(LOCAL_TZ):%d %b %Y, %H:%M} {TZ_LABEL}_")
     if summary:
         lines.append(slack_escape(summary))
     if link_parts:

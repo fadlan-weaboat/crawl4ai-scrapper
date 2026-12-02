@@ -96,6 +96,10 @@ FOCUS_TOPICS = os.getenv(
 # Timestamps shown in Slack are converted to this zone.
 TIMEZONE = os.getenv("TIMEZONE", "Asia/Jakarta")
 TZ_LABEL = os.getenv("TZ_LABEL", "WIB")
+# Time awareness
+MAX_AGE_HOURS = float(os.getenv("MAX_AGE_HOURS", "24"))   # drop items published longer ago; 0 = off
+SKIP_UNDATED = env_bool("SKIP_UNDATED", False)            # true = also drop items with no date
+SEED_NEW_PAGES = env_bool("SEED_NEW_PAGES", True)         # first sight of a page: remember, don't post
 
 # Fallback base for relative links when a file has no "<!-- source: URL -->" header
 SOURCE_BASE_URL = os.getenv("SOURCE_BASE_URL", "")
@@ -149,7 +153,8 @@ Rules:
    "pdf": link to a PDF document for THIS item, copied exactly from the document, or null.
 4. NEVER invent or guess dates, times or URLs. Use only what appears in the document. Use null when something is not shown.
 5. If no item matches the focus topics, return [].
-6. At most {MAX_ITEMS} items, most recent first."""
+6. At most {MAX_ITEMS} items, most recent first.
+7. The user message states the current date and time. Use it to turn words like "today", "yesterday", "hari ini" or "kemarin" into dates."""
 
 # Used only if the model's JSON cannot be parsed
 FALLBACK_PROMPT = """You are an assistant that summarizes Crawl4AI scraped Markdown documents for Slack.
@@ -305,23 +310,21 @@ REL_UNITS = {
 }
 
 
-def format_published(iso, raw) -> str | None:
-    """Human-readable publish time: exact if the model gave a valid ISO date,
-    approximate ("≈") for relative times like '2 jam lalu', otherwise the raw text."""
+def parse_published(iso, raw):
+    """-> (datetime | None, kind) with kind in {"exact", "date", "approx", None}."""
     iso = iso.strip() if isinstance(iso, str) else ""
     raw = raw.strip() if isinstance(raw, str) else ""
     now = datetime.now(LOCAL_TZ)
 
     if iso:
         try:
-            has_time = len(iso) > 10
             dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=LOCAL_TZ)
             dt = dt.astimezone(LOCAL_TZ)
             if dt > now + timedelta(days=1):  # model error: far in the future
                 raise ValueError("future date")
-            return dt.strftime("%d %b %Y, %H:%M ") + TZ_LABEL if has_time else dt.strftime("%d %b %Y")
+            return dt, ("exact" if len(iso) > 10 else "date")
         except ValueError:
             pass
 
@@ -329,11 +332,31 @@ def format_published(iso, raw) -> str | None:
     if m:
         unit = REL_UNITS.get(m.group(2).lower().rstrip("s"))
         if unit:
-            dt = now - timedelta(**{unit: int(m.group(1))})
-            fmt = "%d %b %Y" if unit == "days" else "%d %b %Y, %H:%M "
-            return "≈ " + dt.strftime(fmt) + ("" if unit == "days" else TZ_LABEL)
+            return now - timedelta(**{unit: int(m.group(1))}), ("date" if unit == "days" else "approx")
+    return None, None
 
+
+def format_published(iso, raw) -> str | None:
+    """Human-readable publish time: exact if the model gave a valid ISO date,
+    approximate ("≈") for relative times like '2 jam lalu', otherwise the raw text."""
+    dt, kind = parse_published(iso, raw)
+    if dt:
+        approx = "≈ " if (kind == "approx" or (kind == "date" and not (isinstance(iso, str) and iso.strip()))) else ""
+        if kind == "date":
+            return approx + dt.strftime("%d %b %Y")
+        return approx + dt.strftime("%d %b %Y, %H:%M ") + TZ_LABEL
+    raw = raw.strip() if isinstance(raw, str) else ""
     return raw[:60] or None
+
+
+def is_stale(b: dict) -> bool:
+    """True if the item is older than MAX_AGE_HOURS (or undated and SKIP_UNDATED is on)."""
+    if MAX_AGE_HOURS <= 0:
+        return False
+    dt = b.get("published_dt")
+    if dt is None:
+        return SKIP_UNDATED
+    return datetime.now(LOCAL_TZ) - dt > timedelta(hours=MAX_AGE_HOURS)
 
 
 def build_item(item: dict, links: dict, base: str, source_url: str | None) -> dict:
@@ -360,6 +383,9 @@ def build_item(item: dict, links: dict, base: str, source_url: str | None) -> di
         link_parts.append(f"<{source_url}|Source page>")
 
     published = format_published(item.get("published"), item.get("published_raw"))
+    pub_dt, pub_kind = parse_published(item.get("published"), item.get("published_raw"))
+    if pub_dt is not None and pub_kind == "date":
+        pub_dt += timedelta(days=1)  # date-only: treat as end of that day, never drop today's items
 
     lines = [f"*{slack_escape(headline)}*"]
     if published:
@@ -372,7 +398,7 @@ def build_item(item: dict, links: dict, base: str, source_url: str | None) -> di
         lines.append(slack_escape(summary))
     if link_parts:
         lines.append(" • ".join(link_parts))
-    return {"text": "\n".join(lines), "key": key, "urls": [u for u in (page, pdf) if u]}
+    return {"text": "\n".join(lines), "key": key, "urls": [u for u in (page, pdf) if u], "published_dt": pub_dt}
 
 
 def split_text(text: str, limit: int = SLACK_CHUNK) -> list[str]:
@@ -548,12 +574,21 @@ def summarize_and_post(file_path: Path):
 
             seen_list = list(entry.get("seen") or []) if entry else []
             seen = set(seen_list)
+            seed_only = SEED_NEW_PAGES and entry is None  # first sight of this page
 
-            reply = call_llm(SYSTEM_PROMPT, f"Page URL: {source_url or file_path.name}\n\nScraped Markdown:\n{body}")
+            now_txt = f"{datetime.now(LOCAL_TZ):%Y-%m-%d %H:%M} {TZ_LABEL} ({TIMEZONE})"
+            reply = call_llm(
+                SYSTEM_PROMPT,
+                f"Current time: {now_txt}\nPage URL: {source_url or file_path.name}\n\nScraped Markdown:\n{body}",
+            )
             try:
                 items = parse_items(reply)[:MAX_ITEMS]
             except Exception as e:
                 log.warning("Unparseable LLM JSON for %s (%s); using plain summary", file_path.name, e)
+                if seed_only:
+                    record(key, file_hash, [norm(u) for u in links])
+                    log.info("Seeded %s on first sight (nothing posted)", file_path.name)
+                    return
                 blocks = plain_summary_blocks(file_path.name, body, links, source_url)
                 post_to_channels(pack_blocks(blocks), channels)
                 record(key, file_hash, seen_list + [k for k, (_, u) in links.items() if is_pdf(u)])
@@ -562,6 +597,10 @@ def summarize_and_post(file_path: Path):
 
             built = [build_item(it, links, base, source_url) for it in items]
             fresh = [b for b in built if not ONLY_NEW or b["key"] not in seen]
+            stale = [b for b in fresh if is_stale(b)]
+            if stale:
+                fresh = [b for b in fresh if b not in stale]
+                log.info("Skipped %d item(s) older than %gh for %s", len(stale), MAX_AGE_HOURS, file_path.name)
 
             # PDFs on the page that no item claimed (and haven't been posted before)
             used = {norm(u) for b in built for u in b["urls"]}
@@ -571,7 +610,9 @@ def summarize_and_post(file_path: Path):
                 if is_pdf(u) and k not in used and (not ONLY_NEW or k not in seen)
             ][:10]
 
-            if not fresh and not extra_pdfs:
+            if seed_only:
+                log.info("Seeded %d item(s) for %s on first sight (nothing posted)", len(built), file_path.name)
+            elif not fresh and not extra_pdfs:
                 log.info("No new items for %s", file_path.name)
             else:
                 n = len(fresh)

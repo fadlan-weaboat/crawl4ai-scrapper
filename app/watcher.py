@@ -48,6 +48,38 @@ SLACK_BOT_TOKEN = os.environ["SLACK_BOT_TOKEN"]  # xoxb-...
 SLACK_CHANNEL = os.getenv("SLACK_CHANNEL", "#all-market-data")
 SLACK_UNFURL = env_bool("SLACK_UNFURL", False)  # true = Slack shows link previews
 
+
+# Route pages to channels by source URL.
+#   CHANNEL_MAP="site-or-path=#chan1|#chan2,other-site=#chan1"
+# - the left side is a case-insensitive substring of the page's source URL
+# - "|" sends one source to several channels
+# - repeat a channel in different entries to collect several sources in it
+# - a page matching several entries goes to all of their channels (de-duplicated)
+# - pages that match nothing go to SLACK_CHANNEL
+def _parse_channel_map(raw: str) -> list[tuple[str, list[str]]]:
+    rules = []
+    for part in raw.split(","):
+        if "=" not in part:
+            continue
+        needle, chans = part.rsplit("=", 1)  # rsplit: the needle itself may contain "="
+        chans = [c.strip() for c in chans.split("|") if c.strip()]
+        if needle.strip() and chans:
+            rules.append((needle.strip().lower(), chans))
+    return rules
+
+
+CHANNEL_MAP = _parse_channel_map(os.getenv("CHANNEL_MAP", ""))
+
+
+def channels_for(source_url: str | None, file_name: str) -> list[str]:
+    target = (source_url or file_name).lower()
+    out: list[str] = []
+    for needle, chans in CHANNEL_MAP:
+        if needle in target:
+            out.extend(c for c in chans if c not in out)
+    return out or [SLACK_CHANNEL]
+
+
 # Fallback base for relative links when a file has no "<!-- source: URL -->" header
 SOURCE_BASE_URL = os.getenv("SOURCE_BASE_URL", "")
 ONLY_NEW = env_bool("ONLY_NEW", True)  # skip items already posted for this page
@@ -351,17 +383,31 @@ def call_llm(system_prompt: str, user_content: str) -> str:
     raise RuntimeError("unreachable")
 
 
-def post_chunks(chunks: list[str]):
+def post_chunks(chunks: list[str], channel: str = SLACK_CHANNEL):
     thread_ts = None
     for chunk in chunks:
         resp = slack_client.chat_postMessage(
-            channel=SLACK_CHANNEL,
+            channel=channel,
             text=chunk,
             thread_ts=thread_ts,
             unfurl_links=SLACK_UNFURL,
             unfurl_media=SLACK_UNFURL,
         )
         thread_ts = thread_ts or resp["ts"]
+
+
+def post_to_channels(chunks: list[str], channels: list[str]):
+    """Post to every channel. One failing channel (e.g. bot not invited) is logged and
+    skipped; raises only if NO channel accepted the post, so nothing is recorded as seen."""
+    ok = 0
+    for ch in channels:
+        try:
+            post_chunks(chunks, ch)
+            ok += 1
+        except SlackApiError as e:
+            log.error("Slack post to %s failed: %s", ch, e.response["error"])
+    if not ok:
+        raise RuntimeError(f"could not post to any of: {', '.join(channels)}")
 
 
 def page_label(source_url: str | None, fallback: str) -> str:
@@ -407,7 +453,9 @@ def summarize_and_post(file_path: Path):
         source_url, body = split_source(raw)
         base = source_url or SOURCE_BASE_URL
         links = extract_links(body, base)
-        log.info("Processing %s (%s chars, source=%s)", file_path.name, f"{len(body):,}", source_url or "unknown")
+        channels = channels_for(source_url, file_path.name)
+        log.info("Processing %s (%s chars, source=%s, channels=%s)",
+                 file_path.name, f"{len(body):,}", source_url or "unknown", ", ".join(channels))
 
         try:
             # Migrated old state: remember what is on the page now, post nothing.
@@ -425,9 +473,9 @@ def summarize_and_post(file_path: Path):
             except Exception as e:
                 log.warning("Unparseable LLM JSON for %s (%s); using plain summary", file_path.name, e)
                 blocks = plain_summary_blocks(file_path.name, body, links, source_url)
-                post_chunks(pack_blocks(blocks))
+                post_to_channels(pack_blocks(blocks), channels)
                 record(key, file_hash, seen_list + [k for k, (_, u) in links.items() if is_pdf(u)])
-                log.info("Posted plain summary for %s to %s", file_path.name, SLACK_CHANNEL)
+                log.info("Posted plain summary for %s to %s", file_path.name, ", ".join(channels))
                 return
 
             built = [build_item(it, links, base, source_url) for it in items]
@@ -452,8 +500,8 @@ def summarize_and_post(file_path: Path):
                 if extra_pdfs:
                     lines = [f"• <{u}|{slack_escape(t or u.split('/')[-1].split('?')[0])}>" for t, u in extra_pdfs]
                     blocks.append("*Other PDFs:*\n" + "\n".join(lines))
-                post_chunks(pack_blocks(blocks))
-                log.info("Posted %d item(s) for %s to %s", n, file_path.name, SLACK_CHANNEL)
+                post_to_channels(pack_blocks(blocks), channels)
+                log.info("Posted %d item(s) for %s to %s", n, file_path.name, ", ".join(channels))
 
             new_keys = [b["key"] for b in built] + [norm(u) for _, u in extra_pdfs]
             record(key, file_hash, list(dict.fromkeys(seen_list + new_keys)))
@@ -515,6 +563,10 @@ def main():
     watch_path.mkdir(parents=True, exist_ok=True)
 
     log.info("Chat endpoint: %s", CHAT_URL)
+    if CHANNEL_MAP:
+        for needle, chans in CHANNEL_MAP:
+            log.info("Route: %s -> %s", needle, ", ".join(chans))
+        log.info("Default channel (no match): %s", SLACK_CHANNEL)
     check_slack()
     check_model_available()
 

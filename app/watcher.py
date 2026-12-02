@@ -1,5 +1,6 @@
-"""Watch a Crawl4AI output folder, summarize new/changed .md files with an
-OpenAI-compatible LLM (vLLM, Open WebUI, OpenAI, ...) and post to Slack."""
+"""Watch a Crawl4AI output folder, extract news items with an OpenAI-compatible
+LLM (vLLM, Open WebUI, OpenAI, ...) and post them to Slack, each item
+immediately followed by its source link and/or PDF."""
 
 import hashlib
 import json
@@ -23,6 +24,7 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.polling import PollingObserver
 
+
 # ---------------------------------------------------------------- config
 def env_bool(name: str, default: bool = False) -> bool:
     return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
@@ -32,22 +34,26 @@ WATCH_DIR = os.getenv("WATCH_DIR", os.getenv("CRAWL_OUT", "/data"))
 RECURSIVE = env_bool("RECURSIVE", False)
 USE_POLLING = env_bool("USE_POLLING", False)  # set true on Docker Desktop / network shares
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "5"))
-PROCESS_EXISTING = env_bool("PROCESS_EXISTING", False)  # summarize files already present at startup
+PROCESS_EXISTING = env_bool("PROCESS_EXISTING", False)  # process files already present at startup
 STATE_FILE = Path(os.getenv("STATE_FILE", "/data/.summarizer/processed.json"))
 
 # Base URL INCLUDING the API prefix. The script appends /chat/completions and /models.
 #   vLLM:        http://vllm:8000/v1
 #   Open WebUI:  http://openwebui:8080/api
 #   OpenAI:      https://api.openai.com/v1
-# A bare host with no path gets /v1 appended automatically.
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "EMPTY")  # vLLM accepts any value if no key is set
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "EMPTY")
 MODEL_NAME = os.getenv("MODEL_NAME", "your-model-id")
 
 SLACK_BOT_TOKEN = os.environ["SLACK_BOT_TOKEN"]  # xoxb-...
 SLACK_CHANNEL = os.getenv("SLACK_CHANNEL", "#all-market-data")
+SLACK_UNFURL = env_bool("SLACK_UNFURL", False)  # true = Slack shows link previews
 
-SOURCE_BASE_URL = os.getenv("SOURCE_BASE_URL", "")  # resolves relative PDF links
+# Fallback base for relative links when a file has no "<!-- source: URL -->" header
+SOURCE_BASE_URL = os.getenv("SOURCE_BASE_URL", "")
+ONLY_NEW = env_bool("ONLY_NEW", True)  # skip items already posted for this page
+MAX_ITEMS = int(os.getenv("MAX_ITEMS", "25"))
 MAX_INPUT_CHARS = int(os.getenv("MAX_INPUT_CHARS", "300000"))
+MAX_SEEN = int(os.getenv("MAX_SEEN", "5000"))  # remembered item keys per page
 SLACK_CHUNK = 3000
 WORKERS = int(os.getenv("WORKERS", "2"))
 LLM_TIMEOUT = int(os.getenv("LLM_TIMEOUT", "300"))
@@ -80,12 +86,28 @@ slack_client = WebClient(
     retry_handlers=[RateLimitErrorRetryHandler(max_retry_count=3)],
 )
 
-SYSTEM_PROMPT = """You are an assistant that summarizes Crawl4AI scraped Markdown documents for Slack.
-Follow these strict formatting rules:
+SYSTEM_PROMPT = f"""You extract news items from a scraped web page (Crawl4AI Markdown).
+Rules:
+1. Ignore navigation menus, cookie banners, ads and footer boilerplate. Report only real news, announcements or updates.
+2. Return ONLY a JSON array and nothing else. Each element is an object with these keys:
+   "headline": short headline, max 120 characters.
+   "summary": one or two plain sentences, no Markdown.
+   "url": link to the article or source page for THIS item, copied exactly from the document, or null.
+   "pdf": link to a PDF document for THIS item, copied exactly from the document, or null.
+3. NEVER invent or modify URLs. Use only URLs that appear in the document. Use null when an item has none.
+4. If there is no news, return [].
+5. At most {MAX_ITEMS} items, most recent first."""
+
+# Used only if the model's JSON cannot be parsed
+FALLBACK_PROMPT = """You are an assistant that summarizes Crawl4AI scraped Markdown documents for Slack.
 1. Ignore website navigation menus, cookie banners, and footer boilerplate; focus strictly on the main content.
 2. Write a clear, structured summary using Slack mrkdwn: *bold* (single asterisks), _italics_, and bullet points (•). Do NOT use # headers or **double asterisks**.
 3. Do NOT list or link PDF documents; that section is added automatically after your summary.
 4. Keep the tone concise, accurate, and direct."""
+
+SOURCE_RE = re.compile(r"\A<!--\s*source:\s*(\S+?)\s*-->[ \t]*\n?")
+MD_LINK = re.compile(r'\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)')
+BARE_URL = re.compile(r'https?://[^\s)\]>"\']+')
 
 # ---------------------------------------------------------------- state
 stop_event = threading.Event()
@@ -95,17 +117,28 @@ path_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
 path_locks_guard = threading.Lock()
 
 
-def load_state() -> dict[str, str]:
+def load_state() -> dict:
+    """State v2: {"version": 2, "files": {path: {"hash": str, "seen": [keys] | None}}}.
+    Old state ({path: hash}) is migrated; "seen": None means 'seed silently next time'."""
+    empty = {"version": 2, "files": {}}
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return {}
+        return empty
     except Exception as e:
         log.warning("Could not read state file %s: %s", STATE_FILE, e)
-        return {}
+        return empty
+    if isinstance(raw, dict) and raw.get("version") == 2 and isinstance(raw.get("files"), dict):
+        return raw
+    if isinstance(raw, dict):
+        return {
+            "version": 2,
+            "files": {k: {"hash": v, "seen": None} for k, v in raw.items() if isinstance(v, str)},
+        }
+    return empty
 
 
-def save_state(state: dict[str, str]):
+def save_state(state: dict):
     """Atomic write. Caller must hold hash_lock."""
     try:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -116,7 +149,13 @@ def save_state(state: dict[str, str]):
         log.warning("Could not write state file %s: %s", STATE_FILE, e)
 
 
-processed_hashes = load_state()
+state = load_state()
+
+
+def record(key: str, file_hash: str, seen: list[str]):
+    with hash_lock:  # call only after a successful post
+        state["files"][key] = {"hash": file_hash, "seen": seen[-MAX_SEEN:]}
+        save_state(state)
 
 
 # ---------------------------------------------------------------- helpers
@@ -128,28 +167,47 @@ def is_pdf(url: str) -> bool:
     return urlparse(url).path.lower().endswith(".pdf")
 
 
-def extract_pdf_links(md_text: str) -> list[tuple[str, str]]:
-    """Return unique (title, absolute_url) pairs for every PDF link."""
-    results, seen = [], set()
+def norm(url: str) -> str:
+    """Comparison form of a URL (no fragment, no trailing slash)."""
+    return url.strip().split("#")[0].rstrip("/")
+
+
+def split_source(raw: str) -> tuple[str | None, str]:
+    """Split the '<!-- source: URL -->' header written by crawl.py from the body."""
+    m = SOURCE_RE.match(raw)
+    if m:
+        return m.group(1), raw[m.end():].lstrip("\n")
+    return None, raw
+
+
+def extract_links(md_text: str, base: str) -> dict[str, tuple[str, str]]:
+    """{normalized_url: (title, absolute_url)} for every http(s) link in the page."""
+    found: dict[str, tuple[str, str]] = {}
 
     def add(title: str, url: str):
-        url = url.strip()
-        if SOURCE_BASE_URL:
-            url = urljoin(SOURCE_BASE_URL, url)
+        url = url.strip().rstrip(".,;:")
+        if base:
+            url = urljoin(base, url)
         if not url.lower().startswith(("http://", "https://")):
             return
-        if not is_pdf(url) or url in seen:
-            return
-        seen.add(url)
-        title = title.strip() or url.split("/")[-1].split("?")[0]
-        results.append((title, url))
+        found.setdefault(norm(url), (title.strip(), url))
 
-    md_link = re.compile(r'\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)')
-    for title, url in md_link.findall(md_text):
+    for title, url in MD_LINK.findall(md_text):
         add(title, url)
-    for url in re.findall(r'https?://[^\s)\]>"\']+', md_text):
+    for url in BARE_URL.findall(md_text):
         add("", url)
-    return results
+    return found
+
+
+def pick_link(value, links: dict, base: str) -> str | None:
+    """Accept an LLM-provided URL only if it really appears on the page."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    u = value.strip()
+    if base:
+        u = urljoin(base, u)
+    hit = links.get(norm(u))
+    return hit[1] if hit else None
 
 
 def clean_mrkdwn(text: str) -> str:
@@ -159,6 +217,48 @@ def clean_mrkdwn(text: str) -> str:
     text = re.sub(r"\*\*(.+?)\*\*", r"*\1*", text)
     text = re.sub(r"^\s*[-*]\s+", "• ", text, flags=re.MULTILINE)
     return text.strip()
+
+
+def parse_items(reply: str) -> list[dict]:
+    reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL | re.IGNORECASE)
+    start, end = reply.find("["), reply.rfind("]")
+    if start == -1 or end <= start:
+        raise ValueError("no JSON array in LLM output")
+    data = json.loads(reply[start : end + 1])
+    if not isinstance(data, list):
+        raise ValueError("LLM output is not a JSON array")
+    return [d for d in data if isinstance(d, dict) and str(d.get("headline", "")).strip()]
+
+
+def build_item(item: dict, links: dict, base: str, source_url: str | None) -> dict:
+    """Render one news item. The link line sits directly under the item."""
+    headline = str(item.get("headline", "")).strip()[:200]
+    summary = str(item.get("summary") or "").strip()[:1500]
+    page = pick_link(item.get("url"), links, base)
+    pdf = pick_link(item.get("pdf"), links, base)
+
+    if page and is_pdf(page) and not pdf:  # model put the PDF in "url"
+        page, pdf = None, page
+    if page and source_url and norm(page) == norm(source_url):
+        page = None  # the listing page itself is not an item-specific source
+
+    # dedupe key: the item's own URL if it has one, otherwise the headline
+    key = norm(pdf or page) if (pdf or page) else "h:" + hashlib.sha1(headline.lower().encode()).hexdigest()[:16]
+
+    link_parts = []
+    if page:
+        link_parts.append(f"<{page}|Source>")
+    if pdf:
+        link_parts.append(f"<{pdf}|PDF>")
+    if not link_parts and source_url:
+        link_parts.append(f"<{source_url}|Source page>")
+
+    lines = [f"*{slack_escape(headline)}*"]
+    if summary:
+        lines.append(slack_escape(summary))
+    if link_parts:
+        lines.append(" • ".join(link_parts))
+    return {"text": "\n".join(lines), "key": key, "urls": [u for u in (page, pdf) if u]}
 
 
 def split_text(text: str, limit: int = SLACK_CHUNK) -> list[str]:
@@ -181,6 +281,25 @@ def split_text(text: str, limit: int = SLACK_CHUNK) -> list[str]:
     return chunks
 
 
+def pack_blocks(blocks: list[str], limit: int = SLACK_CHUNK) -> list[str]:
+    """Pack whole items into messages so an item is never split from its link."""
+    chunks, cur = [], ""
+    for b in blocks:
+        if len(b) > limit:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            chunks.extend(split_text(b, limit))
+        elif cur and len(cur) + 2 + len(b) > limit:
+            chunks.append(cur)
+            cur = b
+        else:
+            cur = f"{cur}\n\n{b}" if cur else b
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def wait_until_stable(path: Path, timeout: float = 30.0) -> bool:
     """Wait until the file size stops changing (crawler finished writing)."""
     deadline = time.time() + timeout
@@ -196,17 +315,17 @@ def wait_until_stable(path: Path, timeout: float = 30.0) -> bool:
     return path.exists() and path.stat().st_size > 0
 
 
-def call_llm(file_name: str, content: str) -> str:
-    if len(content) > MAX_INPUT_CHARS:
-        content = content[:MAX_INPUT_CHARS] + "\n\n[... content truncated ...]"
+def call_llm(system_prompt: str, user_content: str) -> str:
+    if len(user_content) > MAX_INPUT_CHARS:
+        user_content = user_content[:MAX_INPUT_CHARS] + "\n\n[... content truncated ...]"
 
     payload = {
         "model": MODEL_NAME,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"Source File: {file_name}\n\nFull Scraped Markdown:\n{content}"},
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
         ],
-        "temperature": 0.2,
+        "temperature": 0.1,
     }
     headers = {"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"}
 
@@ -232,20 +351,40 @@ def call_llm(file_name: str, content: str) -> str:
     raise RuntimeError("unreachable")
 
 
-def post_to_slack(text: str):
+def post_chunks(chunks: list[str]):
     thread_ts = None
-    for chunk in split_text(text):
+    for chunk in chunks:
         resp = slack_client.chat_postMessage(
             channel=SLACK_CHANNEL,
             text=chunk,
             thread_ts=thread_ts,
-            unfurl_links=False,
-            unfurl_media=False,
+            unfurl_links=SLACK_UNFURL,
+            unfurl_media=SLACK_UNFURL,
         )
         thread_ts = thread_ts or resp["ts"]
 
 
+def page_label(source_url: str | None, fallback: str) -> str:
+    if not source_url:
+        return fallback
+    p = urlparse(source_url)
+    return f"{p.netloc}{p.path}".rstrip("/")[:80] or source_url
+
+
 # ---------------------------------------------------------------- main work
+def plain_summary_blocks(file_name: str, body: str, links: dict, source_url: str | None) -> list[str]:
+    """Fallback when the model's JSON can't be parsed: old-style summary + links."""
+    summary = clean_mrkdwn(call_llm(FALLBACK_PROMPT, f"Source File: {file_name}\n\nFull Scraped Markdown:\n{body}"))
+    blocks = [summary]
+    if source_url:
+        blocks.append(f"*Source:* <{source_url}|{slack_escape(page_label(source_url, file_name))}>")
+    pdfs = [(t, u) for _, (t, u) in links.items() if is_pdf(u)]
+    if pdfs:
+        lines = [f"• <{u}|{slack_escape(t or u.split('/')[-1].split('?')[0])}>" for t, u in pdfs]
+        blocks.append("*PDF Documents:*\n" + "\n".join(lines))
+    return blocks
+
+
 def summarize_and_post(file_path: Path):
     key = str(file_path)
     with path_locks_guard:
@@ -255,31 +394,69 @@ def summarize_and_post(file_path: Path):
         if stop_event.is_set() or not wait_until_stable(file_path):
             return
 
-        content = file_path.read_text(encoding="utf-8", errors="replace").strip()
-        if not content:
+        raw = file_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
             return
 
-        file_hash = hashlib.md5(content.encode("utf-8")).hexdigest()
+        file_hash = hashlib.md5(raw.encode("utf-8")).hexdigest()
         with hash_lock:
-            if processed_hashes.get(key) == file_hash:
-                return
+            entry = state["files"].get(key)
+        if entry and entry.get("hash") == file_hash:
+            return
 
-        log.info("Processing %s (%s chars)", file_path.name, f"{len(content):,}")
+        source_url, body = split_source(raw)
+        base = source_url or SOURCE_BASE_URL
+        links = extract_links(body, base)
+        log.info("Processing %s (%s chars, source=%s)", file_path.name, f"{len(body):,}", source_url or "unknown")
 
         try:
-            summary = clean_mrkdwn(call_llm(file_path.name, content))
+            # Migrated old state: remember what is on the page now, post nothing.
+            if entry and entry.get("seen") is None:
+                record(key, file_hash, [norm(u) for u in links])
+                log.info("Seeded seen-list for %s from legacy state (nothing posted)", file_path.name)
+                return
 
-            pdf_links = extract_pdf_links(content)
-            if pdf_links:
-                lines = [f"• <{url}|{slack_escape(title)}>" for title, url in pdf_links]
-                summary += "\n\n*PDF Documents:*\n" + "\n".join(lines)
+            seen_list = list(entry.get("seen") or []) if entry else []
+            seen = set(seen_list)
 
-            post_to_slack(summary)
+            reply = call_llm(SYSTEM_PROMPT, f"Page URL: {source_url or file_path.name}\n\nScraped Markdown:\n{body}")
+            try:
+                items = parse_items(reply)[:MAX_ITEMS]
+            except Exception as e:
+                log.warning("Unparseable LLM JSON for %s (%s); using plain summary", file_path.name, e)
+                blocks = plain_summary_blocks(file_path.name, body, links, source_url)
+                post_chunks(pack_blocks(blocks))
+                record(key, file_hash, seen_list + [k for k, (_, u) in links.items() if is_pdf(u)])
+                log.info("Posted plain summary for %s to %s", file_path.name, SLACK_CHANNEL)
+                return
 
-            with hash_lock:  # mark done only after a successful post
-                processed_hashes[key] = file_hash
-                save_state(processed_hashes)
-            log.info("Posted summary for %s to %s", file_path.name, SLACK_CHANNEL)
+            built = [build_item(it, links, base, source_url) for it in items]
+            fresh = [b for b in built if not ONLY_NEW or b["key"] not in seen]
+
+            # PDFs on the page that no item claimed (and haven't been posted before)
+            used = {norm(u) for b in built for u in b["urls"]}
+            extra_pdfs = [
+                (t, u)
+                for k, (t, u) in links.items()
+                if is_pdf(u) and k not in used and (not ONLY_NEW or k not in seen)
+            ][:10]
+
+            if not fresh and not extra_pdfs:
+                log.info("No new items for %s", file_path.name)
+            else:
+                n = len(fresh)
+                head = f"*<{source_url}|{slack_escape(page_label(source_url, file_path.name))}>*" if source_url \
+                    else f"*{slack_escape(file_path.name)}*"
+                blocks = [f"{head} — {n} new item{'s' if n != 1 else ''}" if n else head]
+                blocks += [b["text"] for b in fresh]
+                if extra_pdfs:
+                    lines = [f"• <{u}|{slack_escape(t or u.split('/')[-1].split('?')[0])}>" for t, u in extra_pdfs]
+                    blocks.append("*Other PDFs:*\n" + "\n".join(lines))
+                post_chunks(pack_blocks(blocks))
+                log.info("Posted %d item(s) for %s to %s", n, file_path.name, SLACK_CHANNEL)
+
+            new_keys = [b["key"] for b in built] + [norm(u) for _, u in extra_pdfs]
+            record(key, file_hash, list(dict.fromkeys(seen_list + new_keys)))
 
         except SlackApiError as e:
             log.error("Slack API error for %s: %s", file_path.name, e.response["error"])
@@ -346,8 +523,8 @@ def main():
     observer.schedule(handler, str(watch_path), recursive=RECURSIVE)
     observer.start()
     log.info(
-        "Watching %s (recursive=%s, polling=%s, workers=%d)",
-        watch_path, RECURSIVE, USE_POLLING, WORKERS,
+        "Watching %s (recursive=%s, polling=%s, workers=%d, only_new=%s)",
+        watch_path, RECURSIVE, USE_POLLING, WORKERS, ONLY_NEW,
     )
 
     if PROCESS_EXISTING:

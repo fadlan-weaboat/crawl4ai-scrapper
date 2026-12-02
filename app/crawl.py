@@ -35,16 +35,24 @@ def slug(url):
     p = urlparse(url)
     return re.sub(r"[^a-zA-Z0-9]+", "_", f"{p.netloc}{p.path}").strip("_") or "index"
 
+def write_atomic(path, data):
+    # write to a dotfile, then rename: the watcher never sees a half-written .md
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
 def save(url, md):
     name = slug(url)
     latest = OUT_DIR / f"{name}.md"
-    if latest.exists() and hashlib.sha256(latest.read_bytes()).hexdigest() == hashlib.sha256(md.encode()).hexdigest():
+    # first line tells downstream tools (the Slack watcher) where the page came from
+    data = f"<!-- source: {url} -->\n{md}".encode("utf-8")
+    if latest.exists() and hashlib.sha256(latest.read_bytes()).digest() == hashlib.sha256(data).digest():
         return False
-    latest.write_text(md, encoding="utf-8")
+    write_atomic(latest, data)
     if KEEP_HISTORY:
         hist = OUT_DIR / "history" / name
         hist.mkdir(parents=True, exist_ok=True)
-        (hist / f"{datetime.now():%Y%m%d_%H%M%S}.md").write_text(md, encoding="utf-8")
+        (hist / f"{datetime.now():%Y%m%d_%H%M%S}.md").write_bytes(data)
     return True
 
 # --- rotation ---------------------------------------------------------------

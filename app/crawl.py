@@ -17,6 +17,13 @@ URLS_FILE = Path("/app/urls.txt")
 # PROXY_USERNAME / PROXY_PASSWORD   optional, for authenticated proxies
 MAX_ROTATIONS = int(os.environ.get("MAX_ROTATIONS_PER_CYCLE", "3"))
 CONCURRENCY = int(os.environ.get("CONCURRENCY", "5"))  # lower = gentler on sites
+# FALLBACK_DIRECT=true: if the proxy itself is down (e.g. phone off), retry those
+# URLs once without a proxy. Those requests come from your normal IP.
+# TEXT_MODE=true: Crawl4AI skips images/heavy assets. Big data saver on a metered proxy.
+TEXT_MODE = os.environ.get("TEXT_MODE", "false").lower() == "true"
+FALLBACK_DIRECT = os.environ.get("FALLBACK_DIRECT", "false").lower() == "true"
+PROXY_ERRORS = ("err_proxy", "err_socks", "err_tunnel", "err_connection_",
+                "err_timed_out", "timeout")
 BLOCK_STATUSES = {403, 429, 503}
 BLOCK_MARKERS = ("captcha", "access denied", "verify you are human", "just a moment",
                  "attention required", "unusual traffic", "are you a robot",
@@ -113,16 +120,18 @@ class Rotator:
         return False
 
 def make_browser_config(proxy):
+    kw = {"headless": True}
+    if TEXT_MODE:
+        kw["text_mode"] = True
     if not proxy:
-        return BrowserConfig(headless=True)
+        return BrowserConfig(**kw)
     user = os.environ.get("PROXY_USERNAME") or None
     pwd = os.environ.get("PROXY_PASSWORD") or None
     try:  # newer Crawl4AI
         from crawl4ai import ProxyConfig
-        return BrowserConfig(headless=True,
-                             proxy_config=ProxyConfig(server=proxy, username=user, password=pwd))
+        return BrowserConfig(proxy_config=ProxyConfig(server=proxy, username=user, password=pwd), **kw)
     except (ImportError, TypeError):  # older Crawl4AI
-        return BrowserConfig(headless=True, proxy=proxy)
+        return BrowserConfig(proxy=proxy, **kw)
 
 def is_blocked(r):
     if getattr(r, "status_code", None) in BLOCK_STATUSES:
@@ -137,12 +146,33 @@ def is_blocked(r):
             return True
     return False
 
+def proxy_failed(r):
+    """Failed (not blocked) in a way that looks like the proxy is unreachable."""
+    if r.success:
+        return False
+    err = (getattr(r, "error_message", "") or "").lower()
+    return any(m in err for m in PROXY_ERRORS)
+
 # --- crawling ---------------------------------------------------------------
 async def crawl_batch(urls, proxy):
     # fresh browser per batch so connections go through the new exit after rotation
     cfg = CrawlerRunConfig(cache_mode=CacheMode.BYPASS, semaphore_count=CONCURRENCY)
     async with AsyncWebCrawler(config=make_browser_config(proxy)) as crawler:
         return await crawler.arun_many(urls, config=cfg)
+
+def handle(r, blocked, proxy_down, direct=False):
+    ts = f"{datetime.now():%H:%M:%S}"
+    tag = " (direct)" if direct else ""
+    if is_blocked(r):
+        print(f"[{ts}] BLOCKED{tag} {r.url} (status={getattr(r, 'status_code', None)})")
+        blocked.append(r.url)
+    elif r.success:
+        print(f"[{ts}] {r.url}{tag} -> {'updated' if save(r.url, str(r.markdown)) else 'no change'}")
+    elif proxy_failed(r) and not direct:
+        print(f"[{ts}] PROXY ERROR {r.url}: {r.error_message}")
+        proxy_down.append(r.url)
+    else:
+        print(f"[{ts}] FAILED{tag} {r.url}: {r.error_message}")
 
 async def run_once(rot):
     pending = load_urls()
@@ -152,16 +182,17 @@ async def run_once(rot):
     rotations = 0
     while pending:
         results = await crawl_batch(pending, rot.proxy_url)
-        blocked = []
+        blocked, proxy_down = [], []
         for r in results:
-            ts = f"{datetime.now():%H:%M:%S}"
-            if is_blocked(r):
-                print(f"[{ts}] BLOCKED {r.url} (status={getattr(r, 'status_code', None)})")
-                blocked.append(r.url)
-            elif r.success:
-                print(f"[{ts}] {r.url} -> {'updated' if save(r.url, str(r.markdown)) else 'no change'}")
-            else:
-                print(f"[{ts}] FAILED {r.url}: {r.error_message}")
+            handle(r, blocked, proxy_down)
+
+        if proxy_down and FALLBACK_DIRECT and rot.proxy_url:
+            print(f"proxy unreachable for {len(proxy_down)} URL(s); retrying directly")
+            for r in await crawl_batch(proxy_down, ""):
+                handle(r, [], [], direct=True)
+        elif proxy_down:
+            print(f"proxy unreachable for {len(proxy_down)} URL(s); keeping previous files")
+
         if not blocked:
             break
         if not rot.enabled or rotations >= MAX_ROTATIONS:

@@ -50,5 +50,9 @@ services:
       - PROXY_URL=socks5://tailscale:1055
       - FALLBACK_DIRECT=true   # retry directly if the exit node is unreachable
       - TEXT_MODE=true         # skip images to save proxy data
+      # time window: drop items published longer ago than this (0 = off)
+      - MAX_AGE_HOURS=12
+      - SKIP_UNDATED=false     # true = also drop items with no date
+      - SEED_NEW_PAGES=true    # first sight of a page: remember it, don't post it
     volumes:
       - /mnt/YOURPOOL/crawler/output:/data

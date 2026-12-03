@@ -54,5 +54,6 @@ services:
       - MAX_AGE_HOURS=12
       - SKIP_UNDATED=false     # true = also drop items with no date
       - SEED_NEW_PAGES=true    # first sight of a page: remember it, don't post it
+      - MAX_ITEMS=100          # max items the LLM returns per page
     volumes:
       - /mnt/YOURPOOL/crawler/output:/data
